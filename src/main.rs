@@ -1,11 +1,3 @@
-mod config;
-mod db;
-mod geoip;
-mod metrics;
-mod openvpn;
-mod state;
-mod web;
-
 use std::{
     collections::VecDeque,
     net::SocketAddr,
@@ -17,6 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use openvpn_status_rust::{config, db, geoip, metrics, openvpn, state, web};
 use tokio::sync::{broadcast, mpsc, RwLock};
 use tracing::{info, warn};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
@@ -26,7 +19,10 @@ async fn main() -> Result<()> {
     init_tracing();
 
     let config = Arc::new(config::Config::load()?);
-    info!(version = env!("CARGO_PKG_VERSION"), "openvpn-status-rust starting");
+    info!(
+        version = env!("CARGO_PKG_VERSION"),
+        "openvpn-status-rust starting"
+    );
 
     let db = db::EventStore::init(&config.database_url)
         .await

@@ -251,7 +251,11 @@ fn parse_bytecount(rest: &str, parser: &mut StatusParser) -> Option<ClientEntry>
 
 /// Supervises the TCP connection to one OpenVPN management interface, with
 /// exponential-backoff reconnection.
-pub async fn run_server(state: Arc<AppState>, sid: usize, mut cmd_rx: mpsc::UnboundedReceiver<Command>) {
+pub async fn run_server(
+    state: Arc<AppState>,
+    sid: usize,
+    mut cmd_rx: mpsc::UnboundedReceiver<Command>,
+) {
     let sc = state.config.servers[sid].clone();
     let addr = format!("{}:{}", sc.host, sc.man_port);
     let mut backoff = 1u64;
@@ -353,26 +357,7 @@ async fn session(
                 request_status(&mut wr, &mut pending_status).await?;
             }
             _ = flush.tick() => {
-                if !pending.is_empty() {
-                    let now = unix_now();
-                    let batch: Vec<ClientEntry> = pending
-                        .drain()
-                        .map(|(_, mut e)| {
-                            if let Some((lr, ls, lt)) = last_bytes.get(&e.cid).copied() {
-                                let dt = (now - lt).max(1) as f64;
-                                e.rate_down = e.received.saturating_sub(lr) as f64 / dt;
-                                e.rate_up = e.sent.saturating_sub(ls) as f64 / dt;
-                            }
-                            last_bytes.insert(e.cid, (e.received, e.sent, now));
-                            e
-                        })
-                        .collect();
-                    // Forget rate history for clients that are no longer connected so
-                    // the map cannot grow without bound over a long-running process.
-                    let live: HashSet<u32> = parser.client_ids().into_iter().collect();
-                    last_bytes.retain(|cid, _| live.contains(cid));
-                    apply_updates(state, sid, batch).await;
-                }
+                flush_pending(state, sid, &mut pending, &mut last_bytes, &parser).await;
             }
             cmd = cmd_rx.recv() => {
                 match cmd {
@@ -417,7 +402,9 @@ fn finish_poll(state: &Arc<AppState>, sid: usize, at: &mut VecDeque<Instant>) {
             .latency_ms
             .store(t.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
-    state.servers[sid].last_poll.store(unix_now(), Ordering::Relaxed);
+    state.servers[sid]
+        .last_poll
+        .store(unix_now(), Ordering::Relaxed);
 }
 
 // ---------------------------------------------------------------------------
@@ -445,16 +432,9 @@ async fn apply_diff(
     let server = &state.servers[sid];
     let geo = &state.geo;
 
-    let mut snapshot: Vec<ClientEntry> = diff
-        .snapshot
-        .into_iter()
-        .map(|c| enrich(c, geo))
-        .collect();
-    let connected: Vec<ClientEntry> = diff
-        .connected
-        .into_iter()
-        .map(|c| enrich(c, geo))
-        .collect();
+    let mut snapshot: Vec<ClientEntry> =
+        diff.snapshot.into_iter().map(|c| enrich(c, geo)).collect();
+    let connected: Vec<ClientEntry> = diff.connected.into_iter().map(|c| enrich(c, geo)).collect();
     let disconnected: Vec<ClientEntry> = diff
         .disconnected
         .into_iter()
@@ -515,6 +495,39 @@ async fn apply_diff(
     }
 }
 
+/// Apply batched `>BYTECOUNT_CLI` deltas: compute per-client rates from the
+/// previous totals, drop state for clients that have since disconnected, and push
+/// the result to the live entry list and browsers.
+async fn flush_pending(
+    state: &Arc<AppState>,
+    sid: usize,
+    pending: &mut HashMap<u32, ClientEntry>,
+    last_bytes: &mut HashMap<u32, (u64, u64, i64)>,
+    parser: &StatusParser,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let now = unix_now();
+    let batch: Vec<ClientEntry> = pending
+        .drain()
+        .map(|(_, mut e)| {
+            if let Some((lr, ls, lt)) = last_bytes.get(&e.cid).copied() {
+                let dt = (now - lt).max(1) as f64;
+                e.rate_down = e.received.saturating_sub(lr) as f64 / dt;
+                e.rate_up = e.sent.saturating_sub(ls) as f64 / dt;
+            }
+            last_bytes.insert(e.cid, (e.received, e.sent, now));
+            e
+        })
+        .collect();
+    // Forget rate history for clients that are no longer connected so the map
+    // cannot grow without bound over a long-running process.
+    let live: HashSet<u32> = parser.client_ids().into_iter().collect();
+    last_bytes.retain(|cid, _| live.contains(cid));
+    apply_updates(state, sid, batch).await;
+}
+
 async fn apply_updates(state: &Arc<AppState>, sid: usize, batch: Vec<ClientEntry>) {
     let server = &state.servers[sid];
     let enriched: Vec<ClientEntry> = batch.into_iter().map(|c| enrich(c, &state.geo)).collect();
@@ -572,7 +585,9 @@ async fn record(state: &Arc<AppState>, sid: usize, event: &str, c: &ClientEntry)
 
 fn set_online(state: &Arc<AppState>, sid: usize, online: bool) {
     let server = &state.servers[sid];
-    server.online.store(online, std::sync::atomic::Ordering::Relaxed);
+    server
+        .online
+        .store(online, std::sync::atomic::Ordering::Relaxed);
     let msg = json!({ "kind": "server", "server": sid, "online": online });
     let _ = state.tx.send(msg.to_string());
 }

@@ -98,9 +98,11 @@ impl EventStore {
         )
         .execute(&pool)
         .await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_events_server_ts ON events (server, timestamp)")
-            .execute(&pool)
-            .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_events_server_ts ON events (server, timestamp)",
+        )
+        .execute(&pool)
+        .await?;
 
         Ok(EventStore {
             pool,
@@ -201,8 +203,12 @@ impl EventStore {
                 event: r.get("event"),
                 vpn: r.try_get::<Option<String>, _>("vpn").unwrap_or(None),
                 pub_addr: r.try_get::<Option<String>, _>("pub").unwrap_or(None),
-                country_code: r.try_get::<Option<String>, _>("country_code").unwrap_or(None),
-                country_name: r.try_get::<Option<String>, _>("country_name").unwrap_or(None),
+                country_code: r
+                    .try_get::<Option<String>, _>("country_code")
+                    .unwrap_or(None),
+                country_name: r
+                    .try_get::<Option<String>, _>("country_name")
+                    .unwrap_or(None),
             });
         }
         Ok(out)
@@ -224,7 +230,8 @@ impl EventStore {
 
     /// All matching events (newest first) for export, capped by `limit`.
     pub async fn export(&self, server: i64, search: &str, limit: i64) -> Result<Vec<EventRow>> {
-        self.page(server, 1, limit.clamp(1, 1_000_000), search).await
+        self.page(server, 1, limit.clamp(1, 1_000_000), search)
+            .await
     }
 }
 

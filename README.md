@@ -7,7 +7,9 @@ It talks to each OpenVPN **management interface** over TCP, parses the live clie
 list, enriches it with local GeoIP data, persists an event log to SQLite, and streams
 updates to a dependency-free web UI over WebSocket.
 
-> This repository began as a fork of `AuspeXeu/openvpn-status`.
+> This project began as a fork of
+> [`AuspeXeu/openvpn-status`](https://github.com/AuspeXeu/openvpn-status) and is
+> now an independent, standalone project. See [Acknowledgements](#acknowledgements).
 
 ---
 
@@ -284,6 +286,16 @@ servers/             drop-in JSON server definitions
 Dockerfile           multi-stage build
 docker-compose.sample.yml
 ```
+
+## Acknowledgements
+
+This project is a Rust rewrite of the original
+[`openvpn-status`](https://github.com/AuspeXeu/openvpn-status) web dashboard by
+**AuspeXeu** and its contributors. The original concept, the management-interface
+handling, and the UI/UX that inspired this rewrite all come from their work.
+
+Thank you to AuspeXeu and everyone who contributed to the original project for
+building and sharing it under the MIT license.
 
 ## License
 

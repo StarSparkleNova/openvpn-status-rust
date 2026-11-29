@@ -180,6 +180,8 @@ a:hover { text-decoration: underline; }
 .map .tile { position: absolute; width: 256px; height: 256px; user-select: none; pointer-events: none; }
 .map .marker { position: absolute; transform: translate(-50%, -100%); font-size: 20px; line-height: 1; pointer-events: auto; cursor: pointer; filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.4)); }
 .map-controls { position: relative; margin-top: -52px; margin-right: 12px; display: flex; gap: 6px; justify-content: flex-end; }
+.map-attrib { position: absolute; right: 6px; bottom: 4px; z-index: 10; padding: 1px 6px; font-size: 11px; color: var(--muted); background: var(--panel); border-radius: 4px; pointer-events: none; }
+.map-attrib a { color: inherit; pointer-events: auto; text-decoration: underline; }
 
 footer { display: flex; align-items: center; gap: 8px; padding: 10px 16px; color: var(--muted); font-size: 12px; border-top: 1px solid var(--border); }
 

@@ -1,10 +1,7 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::{
-        atomic::Ordering,
-        Arc, Mutex,
-    },
+    sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -29,7 +26,7 @@ use tracing::error;
 
 use crate::{
     metrics,
-    state::{unix_now, AppState, Command, HistorySample},
+    state::{unix_now, AppState, Command, HistorySample, ServerState},
 };
 
 #[derive(RustEmbed)]
@@ -81,6 +78,54 @@ impl AuthState {
     }
 }
 
+/// Extract `scheme://host[:port]` from a URL template, if possible.
+fn url_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let end = rest.find('/').unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    Some(format!("{scheme}://{}", &rest[..end]))
+}
+
+/// Build a Content-Security-Policy that allows the configured map tile host.
+fn content_security_policy(map_tile_url: &str) -> String {
+    let img = match url_origin(map_tile_url) {
+        Some(origin) => format!("'self' data: {origin}"),
+        None => "'self' data:".to_string(),
+    };
+    format!(
+        "default-src 'self'; \
+         img-src {img}; \
+         style-src 'self' 'unsafe-inline'; \
+         script-src 'self'; \
+         connect-src 'self'; \
+         font-src 'self'; \
+         object-src 'none'; \
+         base-uri 'self'; \
+         frame-ancestors 'none'"
+    )
+}
+
+/// Adds hardening headers (CSP, nosniff, frame/referrer policy) to every response.
+async fn security_headers(State(csp): State<String>, req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    if let Ok(value) = HeaderValue::from_str(&csp) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, value);
+    }
+    res
+}
+
 pub fn build_router(state: Arc<AppState>) -> Router {
     let expected = if state.config.auth_enabled() {
         let user = state.config.username.clone().unwrap_or_default();
@@ -103,7 +148,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/servers/:id/events", get(get_events))
         .route("/api/servers/:id/events/export", get(export_events))
         .route("/api/servers/:id/clients/:cid/disconnect", post(disconnect))
-        .route("/api/servers/:id/clients/disconnect-all", post(disconnect_all))
+        .route(
+            "/api/servers/:id/clients/disconnect-all",
+            post(disconnect_all),
+        )
         .route("/api/servers/:id/refresh", post(refresh))
         .route("/api/live", get(ws_handler))
         .route("/metrics", get(metrics_handler))
@@ -115,12 +163,29 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(protected)
         .layer(tower_http::compression::CompressionLayer::new())
         .layer(tower_http::trace::TraceLayer::new_for_http())
+        .layer(middleware::from_fn_with_state(
+            content_security_policy(&state.config.map_tile_url),
+            security_headers,
+        ))
         .with_state(state)
 }
 
 // ---------------------------------------------------------------------------
 // Auth
 // ---------------------------------------------------------------------------
+
+/// Client IP used for auth throttling: the first `X-Forwarded-For` hop when
+/// present (so a reverse proxy doesn't collapse every client into one bucket),
+/// otherwise the socket peer. Note: `X-Forwarded-For` is spoofable if the app is
+/// exposed directly, so only trust it behind a proxy you control.
+fn client_ip(req: &Request, fallback: IpAddr) -> IpAddr {
+    req.headers()
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(fallback)
+}
 
 async fn auth_mw(
     State(auth): State<Arc<AuthState>>,
@@ -129,7 +194,7 @@ async fn auth_mw(
     next: Next,
 ) -> Response {
     if let Some(expected) = &auth.expected {
-        let ip = peer.ip();
+        let ip = client_ip(&req, peer.ip());
         if auth.is_locked(ip) {
             return too_many_requests();
         }
@@ -214,9 +279,18 @@ async fn get_servers(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(list)
 }
 
+fn not_found() -> Response {
+    (StatusCode::NOT_FOUND, "unknown server").into_response()
+}
+
+/// Resolve a server by id.
+fn server(state: &AppState, id: usize) -> Option<&Arc<ServerState>> {
+    state.servers.get(id)
+}
+
 async fn get_history(State(state): State<Arc<AppState>>, Path(id): Path<usize>) -> Response {
-    let Some(server) = state.servers.get(id) else {
-        return (StatusCode::NOT_FOUND, "unknown server").into_response();
+    let Some(server) = server(&state, id) else {
+        return not_found();
     };
     let samples: Vec<HistorySample> = server
         .history
@@ -227,8 +301,8 @@ async fn get_history(State(state): State<Arc<AppState>>, Path(id): Path<usize>) 
 }
 
 async fn get_clients(State(state): State<Arc<AppState>>, Path(id): Path<usize>) -> Response {
-    let Some(server) = state.servers.get(id) else {
-        return (StatusCode::NOT_FOUND, "unknown server").into_response();
+    let Some(server) = server(&state, id) else {
+        return not_found();
     };
     let mut entries = server.entries.read().await.clone();
     entries.sort_by(|a, b| {
@@ -258,8 +332,8 @@ async fn get_events(
     Path(id): Path<usize>,
     Query(q): Query<EventQuery>,
 ) -> Response {
-    if state.servers.get(id).is_none() {
-        return (StatusCode::NOT_FOUND, "unknown server").into_response();
+    if server(&state, id).is_none() {
+        return not_found();
     }
     let page = q.page.unwrap_or(1).max(1);
     let size = q.size.unwrap_or(25).clamp(1, 1000);
@@ -287,11 +361,15 @@ async fn disconnect(
     State(state): State<Arc<AppState>>,
     Path((id, cid)): Path<(usize, u32)>,
 ) -> Response {
-    let Some(server) = state.servers.get(id) else {
-        return (StatusCode::NOT_FOUND, "unknown server").into_response();
+    let Some(server) = server(&state, id) else {
+        return not_found();
     };
     if !server.online.load(Ordering::Relaxed) {
-        return (StatusCode::SERVICE_UNAVAILABLE, "management connection is down").into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "management connection is down",
+        )
+            .into_response();
     }
     match server.cmd_tx.send(Command::Disconnect(cid)) {
         Ok(_) => StatusCode::ACCEPTED.into_response(),
@@ -300,11 +378,15 @@ async fn disconnect(
 }
 
 async fn disconnect_all(State(state): State<Arc<AppState>>, Path(id): Path<usize>) -> Response {
-    let Some(server) = state.servers.get(id) else {
-        return (StatusCode::NOT_FOUND, "unknown server").into_response();
+    let Some(server) = server(&state, id) else {
+        return not_found();
     };
     if !server.online.load(Ordering::Relaxed) {
-        return (StatusCode::SERVICE_UNAVAILABLE, "management connection is down").into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "management connection is down",
+        )
+            .into_response();
     }
     match server.cmd_tx.send(Command::DisconnectAll) {
         Ok(_) => StatusCode::ACCEPTED.into_response(),
@@ -313,8 +395,8 @@ async fn disconnect_all(State(state): State<Arc<AppState>>, Path(id): Path<usize
 }
 
 async fn refresh(State(state): State<Arc<AppState>>, Path(id): Path<usize>) -> Response {
-    let Some(server) = state.servers.get(id) else {
-        return (StatusCode::NOT_FOUND, "unknown server").into_response();
+    let Some(server) = server(&state, id) else {
+        return not_found();
     };
     match server.cmd_tx.send(Command::Refresh) {
         Ok(_) => StatusCode::ACCEPTED.into_response(),
@@ -334,8 +416,8 @@ async fn export_events(
     Path(id): Path<usize>,
     Query(q): Query<ExportQuery>,
 ) -> Response {
-    if state.servers.get(id).is_none() {
-        return (StatusCode::NOT_FOUND, "unknown server").into_response();
+    if server(&state, id).is_none() {
+        return not_found();
     }
     let search = q.search.unwrap_or_default();
     let limit = q.limit.unwrap_or(100_000);
@@ -387,12 +469,20 @@ fn csv_response(id: usize, rows: &[crate::db::EventRow]) -> Response {
             csv_field(r.country_name.as_deref().unwrap_or("")),
         ));
     }
-    attachment(out, "text/csv; charset=utf-8", &format!("events-server-{id}.csv"))
+    attachment(
+        out,
+        "text/csv; charset=utf-8",
+        &format!("events-server-{id}.csv"),
+    )
 }
 
 fn json_attachment(id: usize, rows: &[crate::db::EventRow]) -> Response {
     let body = serde_json::to_string(rows).unwrap_or_else(|_| "[]".to_string());
-    attachment(body, "application/json", &format!("events-server-{id}.json"))
+    attachment(
+        body,
+        "application/json",
+        &format!("events-server-{id}.json"),
+    )
 }
 
 fn attachment(body: String, content_type: &'static str, filename: &str) -> Response {
@@ -400,8 +490,7 @@ fn attachment(body: String, content_type: &'static str, filename: &str) -> Respo
     res.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     if let Ok(hv) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
-        res.headers_mut()
-            .insert(header::CONTENT_DISPOSITION, hv);
+        res.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
     }
     res
 }
@@ -452,7 +541,17 @@ async fn static_handler(uri: Uri) -> Response {
     match Assets::get(path) {
         Some(file) => {
             let mime = file.metadata.mimetype();
-            ([(header::CONTENT_TYPE, mime)], file.data.into_owned()).into_response()
+            // The shell must revalidate so new deploys are picked up; immutable
+            // static assets can be cached briefly.
+            let cache = if path == "index.html" {
+                "no-cache"
+            } else {
+                "public, max-age=3600"
+            };
+            let mut res = ([(header::CONTENT_TYPE, mime)], file.data.into_owned()).into_response();
+            res.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+            res
         }
         None => (StatusCode::NOT_FOUND, "Not found").into_response(),
     }

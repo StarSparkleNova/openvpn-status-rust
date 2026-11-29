@@ -38,7 +38,10 @@ pub fn render(state: &AppState) -> String {
     out.push_str("# TYPE openvpn_status_clients gauge\n");
     for s in &state.servers {
         let n = s.entries.try_read().map(|e| e.len()).unwrap_or(0);
-        out.push_str(&format!("openvpn_status_clients{{server=\"{}\"}} {}\n", s.id, n));
+        out.push_str(&format!(
+            "openvpn_status_clients{{server=\"{}\"}} {}\n",
+            s.id, n
+        ));
     }
 
     out.push_str("# HELP openvpn_status_connects_total Total connect events observed.\n");
@@ -68,7 +71,9 @@ pub fn render(state: &AppState) -> String {
         state.metrics.events_total.load(Ordering::Relaxed)
     ));
 
-    out.push_str("# HELP openvpn_status_poll_latency_ms Round-trip time of the last status poll.\n");
+    out.push_str(
+        "# HELP openvpn_status_poll_latency_ms Round-trip time of the last status poll.\n",
+    );
     out.push_str("# TYPE openvpn_status_poll_latency_ms gauge\n");
     for s in &state.servers {
         out.push_str(&format!(

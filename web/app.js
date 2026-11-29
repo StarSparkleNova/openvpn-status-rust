@@ -525,6 +525,8 @@ const MapView = (() => {
     el = $("#map");
     if (!el) return;
     tileUrl = tileUrlCfg || "";
+    const attrib = $("#mapAttrib");
+    if (attrib) attrib.classList.toggle("hidden", !tileUrl);
     layer = document.createElement("div");
     layer.style.cssText = "position:absolute;inset:0;pointer-events:none;";
     el.appendChild(layer);
