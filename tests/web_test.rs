@@ -75,7 +75,10 @@ async fn security_headers_present_on_every_response() {
     let (_s, h, _b) = send(&router, get("/healthz")).await;
     assert_eq!(h.get("x-content-type-options").unwrap(), "nosniff");
     assert_eq!(h.get("x-frame-options").unwrap(), "DENY");
-    assert_eq!(h.get("referrer-policy").unwrap(), "no-referrer");
+    assert_eq!(
+        h.get("referrer-policy").unwrap(),
+        "strict-origin-when-cross-origin"
+    );
     let csp = h.get("content-security-policy").unwrap().to_str().unwrap();
     assert!(csp.contains("default-src 'self'"));
     assert!(

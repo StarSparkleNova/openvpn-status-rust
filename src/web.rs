@@ -116,9 +116,13 @@ async fn security_headers(State(csp): State<String>, req: Request, next: Next) -
         HeaderValue::from_static("nosniff"),
     );
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    // `strict-origin-when-cross-origin` (not `no-referrer`): the map loads tiles
+    // from OpenStreetMap, whose tile usage policy requires a valid Referer to
+    // identify the app. This still sends only the origin (never the path) to
+    // third parties, so it stays privacy-preserving.
     headers.insert(
         header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
     );
     if let Ok(value) = HeaderValue::from_str(&csp) {
         headers.insert(header::CONTENT_SECURITY_POLICY, value);
