@@ -10,6 +10,19 @@ use tokio::sync::Mutex;
 
 use crate::state::unix_now;
 
+/// Escape `%`, `_` and `\` so user-supplied search text is matched literally
+/// (used together with `LIKE ... ESCAPE '\'`).
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// A persisted event as returned to the API.
 #[derive(Debug, Serialize)]
 pub struct EventRow {
@@ -102,11 +115,13 @@ impl EventStore {
 
         let existing = sqlx::query(
             "SELECT id, event FROM events
-             WHERE server = ? AND node = ? AND timestamp BETWEEN ? AND ?
+             WHERE server = ? AND node = ? AND pub IS ?
+             AND timestamp BETWEEN ? AND ?
              ORDER BY timestamp DESC LIMIT 1",
         )
         .bind(ev.server)
         .bind(&ev.node)
+        .bind(&ev.pub_addr)
         .bind(ev.timestamp - dedup_secs)
         .bind(ev.timestamp + dedup_secs)
         .fetch_optional(&self.pool)
@@ -144,12 +159,14 @@ impl EventStore {
     }
 
     pub async fn count(&self, server: i64, search: &str) -> Result<i64> {
-        let needle = format!("%{search}%");
-        let row = sqlx::query("SELECT COUNT(*) AS c FROM events WHERE server = ? AND node LIKE ?")
-            .bind(server)
-            .bind(needle)
-            .fetch_one(&self.pool)
-            .await?;
+        let needle = format!("%{}%", escape_like(search));
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS c FROM events WHERE server = ? AND node LIKE ? ESCAPE '\\'",
+        )
+        .bind(server)
+        .bind(needle)
+        .fetch_one(&self.pool)
+        .await?;
         Ok(row.get::<i64, _>("c"))
     }
 
@@ -160,11 +177,11 @@ impl EventStore {
         size: i64,
         search: &str,
     ) -> Result<Vec<EventRow>> {
-        let needle = format!("%{search}%");
+        let needle = format!("%{}%", escape_like(search));
         let offset = (page.max(1) - 1) * size;
         let rows = sqlx::query(
             "SELECT id, timestamp, server, node, event, vpn, pub, country_code, country_name
-             FROM events WHERE server = ? AND node LIKE ?
+             FROM events WHERE server = ? AND node LIKE ? ESCAPE '\\'
              ORDER BY timestamp DESC LIMIT ? OFFSET ?",
         )
         .bind(server)
@@ -208,5 +225,18 @@ impl EventStore {
     /// All matching events (newest first) for export, capped by `limit`.
     pub async fn export(&self, server: i64, search: &str, limit: i64) -> Result<Vec<EventRow>> {
         self.page(server, 1, limit.clamp(1, 1_000_000), search).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_like;
+
+    #[test]
+    fn escapes_like_wildcards() {
+        assert_eq!(escape_like("50%"), "50\\%");
+        assert_eq!(escape_like("a_b"), "a\\_b");
+        assert_eq!(escape_like("back\\slash"), "back\\\\slash");
+        assert_eq!(escape_like("plain"), "plain");
     }
 }

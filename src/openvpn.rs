@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     net::IpAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -205,7 +205,12 @@ fn split_addr(real: &str) -> (String, String) {
 fn build_entry(map: &HashMap<String, String>) -> Option<ClientEntry> {
     let cn = field(map, "Common Name").or_else(|| field(map, "Username"));
     let cid_str = field(map, "Client ID");
-    let key = cn.or(cid_str)?.to_string();
+    // Key by Client ID so clients that share a Common Name (`duplicate-cn`) stay
+    // distinct instead of collapsing into a single entry.
+    let key = match cid_str {
+        Some(cid) => format!("cid:{cid}"),
+        None => cn?.to_string(),
+    };
 
     let (pub_addr, port) = split_addr(field(map, "Real Address").unwrap_or(""));
     let node = cn
@@ -280,7 +285,9 @@ async fn session(
     let sc = state.config.servers[sid].clone();
     let (rd, mut wr) = stream.into_split();
 
-    let mut status_sent_at: Option<Instant> = None;
+    // One entry per in-flight `status 3` request, so each `END` is paired with the
+    // request that produced it (fixes latency when requests overlap).
+    let mut pending_status: VecDeque<Instant> = VecDeque::new();
 
     if let Some(pwd) = sc.man_pwd.as_deref() {
         wr.write_all(format!("{pwd}\r\n").as_bytes()).await?;
@@ -288,7 +295,7 @@ async fn session(
     }
     wr.write_all(format!("bytecount {}\r\n", state.config.bytecount_interval_secs).as_bytes())
         .await?;
-    request_status(&mut wr, &mut status_sent_at).await?;
+    request_status(&mut wr, &mut pending_status).await?;
 
     // Dedicated reader task so the select! loop never loses a partially read line.
     let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
@@ -336,14 +343,14 @@ async fn session(
                 } else if trimmed.starts_with(">CLIENT:ESTABLISHED")
                     || trimmed.starts_with(">CLIENT:DISCONNECT")
                 {
-                    request_status(&mut wr, &mut status_sent_at).await?;
+                    request_status(&mut wr, &mut pending_status).await?;
                 } else if let Some(diff) = parser.handle_line(trimmed) {
-                    finish_poll(state, sid, &mut status_sent_at);
-                    apply_diff(state, sid, diff).await;
+                    finish_poll(state, sid, &mut pending_status);
+                    apply_diff(state, sid, diff, &last_bytes).await;
                 }
             }
             _ = poll.tick() => {
-                request_status(&mut wr, &mut status_sent_at).await?;
+                request_status(&mut wr, &mut pending_status).await?;
             }
             _ = flush.tick() => {
                 if !pending.is_empty() {
@@ -360,6 +367,10 @@ async fn session(
                             e
                         })
                         .collect();
+                    // Forget rate history for clients that are no longer connected so
+                    // the map cannot grow without bound over a long-running process.
+                    let live: HashSet<u32> = parser.client_ids().into_iter().collect();
+                    last_bytes.retain(|cid, _| live.contains(cid));
                     apply_updates(state, sid, batch).await;
                 }
             }
@@ -379,7 +390,7 @@ async fn session(
                         wr.flush().await?;
                     }
                     Some(Command::Refresh) => {
-                        request_status(&mut wr, &mut status_sent_at).await?;
+                        request_status(&mut wr, &mut pending_status).await?;
                     }
                     None => break,
                 }
@@ -389,19 +400,19 @@ async fn session(
     Ok(())
 }
 
-async fn request_status<W>(wr: &mut W, at: &mut Option<Instant>) -> Result<()>
+async fn request_status<W>(wr: &mut W, at: &mut VecDeque<Instant>) -> Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
     wr.write_all(b"status 3\r\n").await?;
     wr.flush().await?;
-    *at = Some(Instant::now());
+    at.push_back(Instant::now());
     Ok(())
 }
 
-fn finish_poll(state: &Arc<AppState>, sid: usize, at: &mut Option<Instant>) {
+fn finish_poll(state: &Arc<AppState>, sid: usize, at: &mut VecDeque<Instant>) {
     use std::sync::atomic::Ordering;
-    if let Some(t) = at.take() {
+    if let Some(t) = at.pop_front() {
         state.servers[sid]
             .latency_ms
             .store(t.elapsed().as_millis() as u64, Ordering::Relaxed);
@@ -425,7 +436,12 @@ fn enrich(mut c: ClientEntry, geo: &Option<Arc<GeoDb>>) -> ClientEntry {
     c
 }
 
-async fn apply_diff(state: &Arc<AppState>, sid: usize, diff: StatusDiff) {
+async fn apply_diff(
+    state: &Arc<AppState>,
+    sid: usize,
+    diff: StatusDiff,
+    last_bytes: &HashMap<u32, (u64, u64, i64)>,
+) {
     let server = &state.servers[sid];
     let geo = &state.geo;
 
@@ -458,6 +474,12 @@ async fn apply_diff(state: &Arc<AppState>, sid: usize, diff: StatusDiff) {
             if let Some((down, up)) = prev.get(&e.cid) {
                 e.rate_down = *down;
                 e.rate_up = *up;
+            }
+            // Prefer the fresher byte-count totals so a status snapshot that was
+            // taken slightly earlier cannot move the counters backwards.
+            if let Some((lr, ls, _)) = last_bytes.get(&e.cid) {
+                e.received = e.received.max(*lr);
+                e.sent = e.sent.max(*ls);
             }
         }
         *entries = snapshot;
@@ -667,5 +689,17 @@ ROUTING_TABLE\t10.8.0.2\tclient1\t203.0.113.5:1194\t999\nEND";
         .unwrap();
         assert_eq!(entry.node, "Unknown_9.9.9.9");
         assert_eq!(entry.cid, 42);
+    }
+
+    #[test]
+    fn duplicate_common_name_keeps_clients_distinct() {
+        let mut p = StatusParser::new(None);
+        let dump = "TITLE\tx\n\
+HEADER\tCLIENT_LIST\tCommon Name\tReal Address\tVirtual Address\tBytes Received\tBytes Sent\tConnected Since (time_t)\tClient ID\n\
+CLIENT_LIST\tsame\t1.2.3.4:1194\t10.8.0.2\t1\t2\t100\t1\n\
+CLIENT_LIST\tsame\t5.6.7.8:1194\t10.8.0.3\t3\t4\t200\t2\nEND";
+        let d = drive(&mut p, dump).expect("status diff");
+        assert_eq!(d.snapshot.len(), 2, "duplicate CN must not collapse");
+        assert_eq!(d.connected.len(), 2);
     }
 }

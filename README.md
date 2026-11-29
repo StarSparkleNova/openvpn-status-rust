@@ -22,7 +22,7 @@ updates to a dependency-free web UI over WebSocket.
 | Frontend | Vue 2 + Vuetify 2 + Leaflet, built with Vue CLI, ~6 CDN dependencies | one self-contained vanilla ES module + CSS, **no CDN, no framework** |
 | Flags | 240 bundled PNGs | Unicode flag emoji (zero assets) |
 | Maps | Leaflet + terminator plugin from CDN | built-in ~150-line slippy map using free OpenStreetMap raster tiles |
-| Auth | default `admin`/`admin` | **no default credentials**; constant-time Basic-auth compare |
+| Auth | default `admin`/`admin` | **no default credentials**; constant-time Basic-auth compare, per-IP lockout |
 | Reconnection | fixed 10 s retry | exponential backoff (1 s → 30 s) |
 | Ops | none | `/healthz`, `/metrics` (Prometheus), structured logs, graceful shutdown |
 | Config | `cfg.json` + env | `config.toml` + env, typed and validated |
@@ -155,13 +155,15 @@ volume mounts:
 
 ## HTTP API
 
-All endpoints except `/healthz` and `/metrics` require Basic auth when it is enabled.
+All endpoints except `/healthz` require Basic auth when it is enabled (this
+includes `/metrics`). Repeated failed auth attempts from one IP are throttled
+with a temporary lockout.
 
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/` | Web UI (embedded) |
 | `GET` | `/healthz` | Liveness probe (`ok`) |
-| `GET` | `/metrics` | Prometheus metrics |
+| `GET` | `/metrics` | Prometheus metrics (requires auth when enabled) |
 | `GET` | `/api/config` | UI config (`version`, `map_tile_url`, intervals) |
 | `GET` | `/api/time` | `{ "time": <unix> }` |
 | `GET` | `/api/servers` | `[{ id, name, host, man_port, online, clients }]` |

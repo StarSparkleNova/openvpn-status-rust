@@ -1,9 +1,17 @@
-use std::sync::{atomic::Ordering, Arc};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    sync::{
+        atomic::Ordering,
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
 
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Path, Query, Request, State,
+        ConnectInfo, Path, Query, Request, State,
     },
     http::{header, HeaderValue, StatusCode, Uri},
     middleware::{self, Next},
@@ -32,6 +40,45 @@ struct Assets;
 struct AuthState {
     /// Base64 of `username:password`, or `None` when auth is disabled.
     expected: Option<String>,
+    /// Failed-attempt tracker for a lightweight per-IP lockout.
+    failures: Arc<Mutex<HashMap<IpAddr, Attempt>>>,
+}
+
+struct Attempt {
+    fails: u32,
+    since: Instant,
+}
+
+const MAX_FAILS: u32 = 5;
+const FAIL_WINDOW: Duration = Duration::from_secs(60);
+const LOCKOUT: Duration = Duration::from_secs(300);
+
+impl AuthState {
+    fn is_locked(&self, ip: IpAddr) -> bool {
+        let f = self.failures.lock().unwrap();
+        match f.get(&ip) {
+            Some(a) if a.fails >= MAX_FAILS => a.since.elapsed() <= LOCKOUT,
+            _ => false,
+        }
+    }
+
+    fn record_failure(&self, ip: IpAddr) {
+        let now = Instant::now();
+        let mut f = self.failures.lock().unwrap();
+        let a = f.entry(ip).or_insert(Attempt {
+            fails: 0,
+            since: now,
+        });
+        if now.duration_since(a.since) > FAIL_WINDOW {
+            a.fails = 0;
+            a.since = now;
+        }
+        a.fails += 1;
+    }
+
+    fn clear(&self, ip: IpAddr) {
+        self.failures.lock().unwrap().remove(&ip);
+    }
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -42,7 +89,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     } else {
         None
     };
-    let auth = Arc::new(AuthState { expected });
+    let auth = Arc::new(AuthState {
+        expected,
+        failures: Arc::new(Mutex::new(HashMap::new())),
+    });
 
     let protected = Router::new()
         .route("/api/config", get(get_config))
@@ -56,12 +106,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/servers/:id/clients/disconnect-all", post(disconnect_all))
         .route("/api/servers/:id/refresh", post(refresh))
         .route("/api/live", get(ws_handler))
+        .route("/metrics", get(metrics_handler))
         .fallback(static_handler)
         .layer(middleware::from_fn_with_state(auth, auth_mw));
 
     Router::new()
         .route("/healthz", get(health))
-        .route("/metrics", get(metrics_handler))
         .merge(protected)
         .layer(tower_http::compression::CompressionLayer::new())
         .layer(tower_http::trace::TraceLayer::new_for_http())
@@ -72,8 +122,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 // Auth
 // ---------------------------------------------------------------------------
 
-async fn auth_mw(State(auth): State<Arc<AuthState>>, req: Request, next: Next) -> Response {
+async fn auth_mw(
+    State(auth): State<Arc<AuthState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
     if let Some(expected) = &auth.expected {
+        let ip = peer.ip();
+        if auth.is_locked(ip) {
+            return too_many_requests();
+        }
         let ok = req
             .headers()
             .get(header::AUTHORIZATION)
@@ -82,8 +141,10 @@ async fn auth_mw(State(auth): State<Arc<AuthState>>, req: Request, next: Next) -
             .map(|tok| bool::from(tok.trim().as_bytes().ct_eq(expected.as_bytes())))
             .unwrap_or(false);
         if !ok {
+            auth.record_failure(ip);
             return unauthorized();
         }
+        auth.clear(ip);
     }
     next.run(req).await
 }
@@ -95,6 +156,14 @@ fn unauthorized() -> Response {
         HeaderValue::from_static("Basic realm=\"openvpn-status\""),
     );
     res
+}
+
+fn too_many_requests() -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        "Too many failed authentication attempts; try again later",
+    )
+        .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -286,10 +355,20 @@ async fn export_events(
 }
 
 fn csv_field(value: &str) -> String {
+    // Neutralise spreadsheet formula injection: a leading = + - @ (or a leading
+    // tab/CR) is prefixed with a single quote so Excel/Sheets treat it as text.
+    let value = if matches!(
+        value.chars().next(),
+        Some('=' | '+' | '-' | '@' | '\t' | '\r')
+    ) {
+        format!("'{value}")
+    } else {
+        value.to_string()
+    };
     if value.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", value.replace('"', "\"\""))
     } else {
-        value.to_string()
+        value
     }
 }
 
@@ -376,5 +455,21 @@ async fn static_handler(uri: Uri) -> Response {
             ([(header::CONTENT_TYPE, mime)], file.data.into_owned()).into_response()
         }
         None => (StatusCode::NOT_FOUND, "Not found").into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::csv_field;
+
+    #[test]
+    fn csv_field_neutralises_formula_injection() {
+        assert_eq!(csv_field("=cmd()"), "'=cmd()");
+        assert_eq!(csv_field("+1"), "'+1");
+        assert_eq!(csv_field("-2"), "'-2");
+        assert_eq!(csv_field("@x"), "'@x");
+        assert_eq!(csv_field("normal"), "normal");
+        assert_eq!(csv_field("a,b"), "\"a,b\"");
+        assert_eq!(csv_field("he said \"hi\""), "\"he said \"\"hi\"\"\"");
     }
 }

@@ -8,6 +8,7 @@ mod web;
 
 use std::{
     collections::VecDeque,
+    net::SocketAddr,
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU64},
         Arc, Mutex,
@@ -107,10 +108,13 @@ async fn main() -> Result<()> {
         .with_context(|| format!("binding {}:{}", config.bind, config.port))?;
     info!(addr = %listener.local_addr()?, "listening");
 
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("server error")?;
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("server error")?;
 
     info!("shutdown complete");
     Ok(())

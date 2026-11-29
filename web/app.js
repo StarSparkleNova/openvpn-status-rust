@@ -281,12 +281,21 @@ function rebuildServerSelect() {
   sel.value = String(state.server);
 }
 
+function syncServerOptions() {
+  const sel = $("#serverSelect");
+  for (const opt of sel.options) {
+    const s = state.servers.find((x) => String(x.id) === opt.value);
+    if (s) opt.textContent = `${s.name}${s.online ? "" : " (offline)"}`;
+  }
+}
+
 async function refreshServers() {
   const servers = await api("/api/servers");
   const changed = servers.length !== state.servers.length
     || servers.some((s, i) => !state.servers[i] || state.servers[i].id !== s.id || state.servers[i].name !== s.name);
   state.servers = servers;
   if (changed) rebuildServerSelect();
+  syncServerOptions();
   updateOnline();
 }
 

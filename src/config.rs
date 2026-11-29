@@ -1,4 +1,4 @@
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, net::IpAddr, path::PathBuf};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -20,6 +20,14 @@ pub struct ServerConfig {
 
 fn default_man_port() -> u16 {
     7505
+}
+
+/// True when `bind` refers to the local host only (loopback IP or `localhost`).
+fn is_loopback(bind: &str) -> bool {
+    match bind.parse::<IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => bind.eq_ignore_ascii_case("localhost"),
+    }
 }
 
 /// Top-level application configuration.
@@ -152,6 +160,14 @@ impl Config {
             }
         } else {
             tracing::warn!("HTTP authentication is disabled: set username/password to enable it");
+            if !is_loopback(&cfg.bind) {
+                tracing::warn!(
+                    bind = %cfg.bind,
+                    "DANGER: listening on a non-loopback address with no authentication; \
+                     the dashboard and client-disconnect controls are reachable by anyone \
+                     who can connect to this port"
+                );
+            }
         }
         if cfg.servers.is_empty() {
             tracing::warn!("no OpenVPN servers configured");
