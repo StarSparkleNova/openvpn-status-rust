@@ -86,6 +86,8 @@ tile server, which is the free, no-key OpenStreetMap raster service
 ## Features
 
 - Multi-server support with live per-server status.
+- **Zero-config auto-discovery** of running OpenVPN management interfaces (parses
+  `openvpn` process args and probes local ports) — no configuration required.
 - Real-time client list pushed over WebSocket (batched byte-count updates).
 - **Live per-client upload/download throughput** derived from byte-count deltas.
 - Connect / disconnect / reconnect events, coalesced and stored in SQLite.
@@ -157,11 +159,14 @@ event_dedup_secs = 60          # window for connect-after-disconnect -> reconnec
 retention_days = 0             # delete events older than N days (0 = keep forever)
 history_points = 720           # history samples kept per server for the chart
 map_tile_url = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"  # "" disables the map
+auto_discover = true           # auto-detect running OpenVPN management interfaces
 
-[[servers]]
-name = "Server A"
-host = "127.0.0.1"
-man_port = 7656
+# Servers are OPTIONAL: with auto_discover = true (default) running OpenVPN
+# instances are detected automatically. Add explicit entries to override/augment:
+# [[servers]]
+# name = "Server A"
+# host = "127.0.0.1"
+# man_port = 7656
 # man_pwd = "1337"
 # netmask = "0.0.0.0/0"        # only merge ROUTING_TABLE rows for IPs inside this CIDR
 ```
@@ -185,6 +190,7 @@ volume mounts:
 | `STATUS_DATABASE_URL` | SQLite URL, e.g. `sqlite:///app/data/status.sqlite` |
 | `STATUS_GEOIP_DB` | Path to a GeoLite2 `.mmdb` |
 | `STATUS_MAP_TILE_URL` | Map tile template; empty disables the map |
+| `STATUS_AUTO_DISCOVER` | Auto-detect running OpenVPN servers (`true`/`false`, default `true`) |
 | `RUST_LOG` | Log filter, e.g. `info` or `openvpn_status=debug,tower_http=warn` |
 
 ---

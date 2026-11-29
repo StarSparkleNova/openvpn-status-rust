@@ -24,7 +24,10 @@ history_points = 720
 
 # Free, no-API-key raster tiles for the map view. Set to "" to disable the map.
 map_tile_url = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+# Auto-detect running OpenVPN management interfaces (no config needed).
+auto_discover = true
 
+# Servers are optional when auto_discover is on; listed here to override/augment.
 [[servers]]
 name = "Server A"
 host = "127.0.0.1"
