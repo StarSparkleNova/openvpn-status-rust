@@ -4,15 +4,24 @@ on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
 
 permissions:
   contents: write
   packages: write
 
 jobs:
+  # The upload action requires the release to already exist, so create it first.
+  create-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/create-gh-release-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   # Cross-compiled standalone binaries for the common platforms.
   build:
+    needs: create-release
     strategy:
       fail-fast: false
       matrix:
@@ -32,9 +41,10 @@ jobs:
           bin: openvpn-status
           target: ${{ matrix.target }}
           build-tool: ${{ matrix.build-tool }}
-          tar: all
+          tar: unix
           zip: windows
           checksum: sha256
+          locked: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
