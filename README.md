@@ -13,6 +13,40 @@ updates to a dependency-free web UI over WebSocket.
 
 ---
 
+## Installation
+
+### Prebuilt binaries (no Rust toolchain required)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/StarSparkleNova/openvpn-status-rust/master/install.sh | sh
+```
+
+This auto-detects your platform, downloads the matching binary from the latest
+[GitHub Release](https://github.com/StarSparkleNova/openvpn-status-rust/releases),
+and installs it to `/usr/local/bin` (or `~/.local/bin` without root). Prebuilt
+targets: Linux (x86_64/aarch64, musl + gnu), macOS (Intel + Apple Silicon),
+Windows (x86_64). You can also download the archives directly from the Releases
+page.
+
+### Cargo (from source)
+
+```bash
+cargo install --locked openvpn-status-rust
+```
+
+### Container image (GHCR)
+
+```bash
+docker run --rm -p 8080:3013 \
+  -e STATUS_USERNAME=admin -e STATUS_PASSWORD=change-me \
+  -v "$PWD/servers:/app/servers:ro" \
+  ghcr.io/starsparklenova/openvpn-status-rust:latest
+```
+
+Then open <http://127.0.0.1:8080>.
+
+---
+
 ## Highlights vs. the original
 
 | Area | Original (Node.js, ~2015–2020) | This rewrite |
@@ -227,6 +261,11 @@ WantedBy=multi-user.target
 ```
 
 ### Docker
+
+A prebuilt multi-arch image is published to GHCR (see
+[Installation](#installation)), so you can skip the build entirely and run
+`ghcr.io/starsparklenova/openvpn-status-rust:latest` directly. To build locally
+instead:
 
 ```bash
 docker build -t openvpn-status-rust .
